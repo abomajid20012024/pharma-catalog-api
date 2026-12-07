@@ -148,8 +148,8 @@
         <table>
           <thead>
             <tr>
-              <th>#</th><th>الاسم</th><th>الاسم الإنجليزي</th><th>الباركود</th>
-              <th>السعر</th><th>الشركة</th><th>البدائل</th><th>الاستخدام</th><th>الجرعة</th><th>التركيب</th>
+              <th>#</th><th>الاسم</th><th>الباركود</th><th>السعر</th>
+              <th>الاسم الإنجليزي</th><th>الشركة</th><th>البدائل</th><th>الاستخدام</th><th>الجرعة</th><th>التركيب</th>
             </tr>
           </thead>
           <tbody id="rows"></tbody>
@@ -199,9 +199,9 @@
         <tr>
           <td data-label="#">${shown + i + 1}</td>
           <td data-label="الاسم">${esc(x.name)}</td>
-          <td class="en" data-label="الاسم الإنجليزي">${esc(x.nameEn)}</td>
           <td data-label="الباركود">${esc(bc(x.barcode))}</td>
           <td class="price" data-label="السعر">${esc(x.price)}</td>
+          <td class="en" data-label="الاسم الإنجليزي">${esc(x.nameEn)}</td>
           <td data-label="الشركة"><span class="company-tag">${esc(x.company)}</span></td>
           <td data-label="البدائل">${altCell}</td>
           <td data-label="الاستخدام">${esc(x.uses)}</td>

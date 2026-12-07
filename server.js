@@ -18,6 +18,19 @@ const UPSTREAM = process.env.UPSTREAM_URL
   || 'https://arabmix.herokuapp.com/pharma/v2/products/sync';
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 30 * 60 * 1000); // 30 دقيقة
 
+// ---- أسعار النت (سعر الشراء) — مصدر محمي يحتاج توكن تسجيل دخول صيدلية ----
+// التطبيق يجلبها من /pharma/v2/pharmacy/net-prices/sync مع ترويسة Authorization: Bearer <token>.
+// التوكن يصدر فقط من تسجيل الدخول (username/password). التفعيل (install_id) لا يُصدر توكناً.
+const NET_PRICES_URL = process.env.NET_PRICES_URL
+  || 'https://arabmix.herokuapp.com/pharma/v2/pharmacy/net-prices/sync';
+const PHARMA_LOGIN_URL = process.env.PHARMA_LOGIN_URL
+  || 'https://arabmix.herokuapp.com/pharma/v2/pharmacy/auth/login';
+// زوّد إمّا باسم المستخدم + كلمة المرور (مفضّل: يُجدَّد التوكن تلقائياً)،
+// أو بتوكن جاهز عبر PHARMA_ACCESS_TOKEN (أبسط لكنه ينتهي ويحتاج تحديثاً يدوياً).
+const PHARMA_USERNAME = process.env.PHARMA_USERNAME || '';
+const PHARMA_PASSWORD = process.env.PHARMA_PASSWORD || '';
+const STATIC_TOKEN = process.env.PHARMA_ACCESS_TOKEN || '';
+
 // ---------------------------------------------------------------- أدوات
 // تنظيف النصوص من الحروف التالفة ورموز التحكم
 function clean(v) {
@@ -34,26 +47,41 @@ function clean(v) {
 
 const normForm = (f) => String(f ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
 
+// تطبيع اسم عربي للمطابقة: حذف التشكيل والتطويل، وتوحيد الهمزات والتاء المربوطة والألف المقصورة
+const normName = (s) => String(s ?? '')
+  .replace(/[ً-ْـ]/g, '')
+  .replace(/[أإآ]/g, 'ا')
+  .replace(/ة/g, 'ه')
+  .replace(/ى/g, 'ي')
+  .toLowerCase().replace(/\s+/g, ' ').trim();
+
 // ------------------------------------------------------------ جلب المصدر
-// stateBody: {state:'empty'} لمزامنة كاملة، أو {state:'has_data', last_sync_utc} لتزايدية
-function fetchUpstream(stateBody) {
+// POST JSON عام: يفكّ gzip، يحاول تحليل JSON، ويعيد {status, json, text}
+function httpPostJson(urlStr, bodyObj, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify(stateBody || { state: 'empty' });
-    const u = new URL(UPSTREAM);
+    const body = JSON.stringify(bodyObj || {});
+    const u = new URL(urlStr);
     const req = https.request({
       hostname: u.hostname,
       path: u.pathname + u.search,
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+        ...extraHeaders,
+      },
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
         try {
           const buf = Buffer.concat(chunks);
-          const gz = /gzip/i.test((res.headers['content-type'] || '') + (res.headers['content-encoding'] || ''));
-          const raw = gz ? zlib.gunzipSync(buf) : buf;
-          resolve(JSON.parse(raw.toString('utf8')));
+          const enc = (res.headers['content-type'] || '') + (res.headers['content-encoding'] || '');
+          const raw = /gzip/i.test(enc) ? zlib.gunzipSync(buf) : buf;
+          const text = raw.toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* استجابة غير JSON */ }
+          resolve({ status: res.statusCode, json, text });
         } catch (e) { reject(e); }
       });
     });
@@ -63,6 +91,74 @@ function fetchUpstream(stateBody) {
   });
 }
 
+// كتالوج المنتجات العام (بلا مصادقة)
+// stateBody: {state:'empty'} لمزامنة كاملة، أو {state:'has_data', last_sync_utc} لتزايدية
+async function fetchUpstream(stateBody) {
+  const { json } = await httpPostJson(UPSTREAM, stateBody || { state: 'empty' });
+  if (!json) throw new Error('bad_upstream_json');
+  return json;
+}
+
+// -------------------------------------------------- مصادقة الصيدلية (للأسعار)
+const auth = { token: STATIC_TOKEN || null, expiresAt: 0, subscriptionType: null, entitlements: null, loading: null };
+
+const netCredentialsAvailable = () =>
+  !!(STATIC_TOKEN || (PHARMA_USERNAME && PHARMA_PASSWORD));
+
+async function login() {
+  const { status, json } = await httpPostJson(PHARMA_LOGIN_URL, {
+    username: PHARMA_USERNAME, password: PHARMA_PASSWORD,
+  });
+  const token = json && (json.access_token || json.accessToken);
+  if (!token) {
+    const err = new Error('login_failed');
+    err.code = (json && (json.error || json.message)) || `http_${status}`;
+    throw err;
+  }
+  const ttl = Number(json.expires_in_sec || json.expiresInSec || 3600);
+  auth.token = token;
+  auth.expiresAt = Date.now() + Math.max(60, ttl - 60) * 1000; // جدِّد قبل دقيقة من الانتهاء
+  auth.subscriptionType = json.subscription_type || json.subscriptionType || null;
+  auth.entitlements = json.entitlements || null;
+  return token;
+}
+
+// يعيد توكن صالح: الثابت كما هو، وإلا يسجّل الدخول ويخزّن التوكن ويجدّده عند الحاجة
+async function getAccessToken(force = false) {
+  if (STATIC_TOKEN) return STATIC_TOKEN;
+  if (!PHARMA_USERNAME || !PHARMA_PASSWORD) return null;
+  if (!force && auth.token && Date.now() < auth.expiresAt) return auth.token;
+  if (auth.loading) return auth.loading;
+  auth.loading = (async () => { try { return await login(); } finally { auth.loading = null; } })();
+  return auth.loading;
+}
+
+// -------------------------------------------------- جلب أسعار النت
+function mapNetItem(x) {
+  const sako = clean(String(x.sako ?? ''));
+  const rawNet = x.net_price ?? x.net ?? x.netPrice;
+  const net = rawNet === '' || rawNet == null ? null : Number(rawNet);
+  const upd = x.updated_at_utc || x.updatedAtUtc || null;
+  return { sako, net, upd };
+}
+
+async function fetchNetPrices(stateBody) {
+  const token = await getAccessToken();
+  if (!token) { const e = new Error('no_net_credentials'); e.code = 'no_credentials'; throw e; }
+  let { status, json } = await httpPostJson(NET_PRICES_URL, stateBody, { Authorization: `Bearer ${token}` });
+  // توكن منتهٍ (عند استخدام username/password): سجّل دخولاً جديداً وأعد المحاولة مرة واحدة
+  if ((status === 401 || (json && json.error === 'not_logged_in')) && !STATIC_TOKEN && PHARMA_USERNAME) {
+    const t2 = await getAccessToken(true);
+    ({ status, json } = await httpPostJson(NET_PRICES_URL, stateBody, { Authorization: `Bearer ${t2}` }));
+  }
+  if (!json || json.ok === false) {
+    const e = new Error('net_upstream_error');
+    e.code = (json && json.error) || `http_${status}`;
+    throw e;
+  }
+  return json;
+}
+
 // ------------------------------------------------------------ التخزين المؤقت
 const cache = {
   items: null,          // المنتجات المعالَجة
@@ -70,6 +166,15 @@ const cache = {
   altIndex: new Map(),  // تركيب مطبّع -> منتجات
   meta: null,           // {total, generated_at_utc, next_sync_utc}
   fetchedAt: 0,
+  loading: null,
+};
+
+// أسعار النت (سعر الشراء) — خريطة sako -> {net_price, net_updated_at}
+const netCache = {
+  bySako: new Map(),
+  cursor: null,     // مؤشّر آخر مزامنة (next_sync_utc) للمزامنة التزايدية
+  fetchedAt: 0,
+  lastError: null,  // آخر سبب فشل (أو null) — يظهر في /health
   loading: null,
 };
 
@@ -85,6 +190,9 @@ function mapItem(x) {
     uses: clean(x.uses),
     dosage: clean(x.dosage),
     price: x.price === '' || x.price == null ? null : Number(x.price),
+    // عملة السعر: المصدر يرسل currency=2 للمسعّر بالدولار، ويحذف الحقل للمسعّر بالليرة.
+    // إسقاط هذا الحقل يفسد أي مزامنة: 0.75$ تُقرأ 0.75 ل.س.
+    currency: Number(x.currency) === 2 ? 'USD' : 'SYP',
     company: clean(x.company_name),
     fact: x.fact ?? null,
     updated_at: x.updated_at_utc || null,
@@ -127,6 +235,41 @@ async function ensureData(force = false) {
   try { await cache.loading; } finally { cache.loading = null; }
 }
 
+// يضمن وجود أسعار نت حديثة. يفشل بهدوء (يسجّل السبب فقط) كي لا يعطّل تقديم المنتجات.
+// أول مرة أو force => مزامنة كاملة (state:empty) وإعادة بناء الخريطة؛ غير ذلك => تزايدية بالمؤشّر.
+async function ensureNetPrices(force = false) {
+  if (!netCredentialsAvailable()) { netCache.lastError = 'no_credentials'; return; }
+  const stale = !netCache.fetchedAt || (Date.now() - netCache.fetchedAt > CACHE_TTL_MS);
+  if (!force && !stale && netCache.bySako.size) return;
+  if (netCache.loading) return netCache.loading;
+  netCache.loading = (async () => {
+    try {
+      const full = force || !netCache.cursor;
+      const stateBody = full ? { state: 'empty' } : { state: 'has_data', last_sync_utc: netCache.cursor };
+      const snap = await fetchNetPrices(stateBody);
+      const target = full ? new Map() : netCache.bySako; // كامل => أعِد البناء، تزايدي => ادمج
+      for (const it of (snap.items || [])) {
+        const m = mapNetItem(it);
+        if (m.sako) target.set(m.sako, { net_price: m.net, net_updated_at: m.upd });
+      }
+      netCache.bySako = target;
+      netCache.cursor = snap.next_sync_utc || snap.generated_at_utc || netCache.cursor;
+      netCache.fetchedAt = Date.now();
+      netCache.lastError = null;
+    } catch (e) {
+      netCache.lastError = e.code || e.message; // المنتجات تُقدَّم بـ net_price=null
+    } finally { netCache.loading = null; }
+  })();
+  return netCache.loading;
+}
+
+// يدمج سعر النت داخل كائن المنتج (المطابقة بالـ sako)
+function withNet(item) {
+  if (!item) return item;
+  const n = netCache.bySako.get(item.sako);
+  return { ...item, net_price: n ? n.net_price : null, net_updated_at: n ? n.net_updated_at : null };
+}
+
 // --------------------------------------------------------------- الاستجابات
 function sendJSON(res, status, obj) {
   const payload = JSON.stringify(obj);
@@ -145,10 +288,43 @@ function matchAlternatives(barcode) {
   if (!prod) return null;
   const k = normForm(prod.form);
   const group = (k && cache.altIndex.get(k)) || [prod];
+  // الترتيب من الأرخص داخل كل عملة: مقارنة 0.75$ بـ 75 ل.س بلا تحويل تضلّل.
+  // أصناف العملة الأساسية (SYP) أولاً، ثم غيرها، وكل مجموعة مرتّبة تصاعدياً بسعرها.
   const alternatives = group
     .filter((p) => p.barcode !== barcode)
-    .sort((a, b) => (a.price ?? Infinity) - (b.price ?? Infinity));
+    .sort((a, b) =>
+      (a.currency === 'SYP' ? 0 : 1) - (b.currency === 'SYP' ? 0 : 1)
+      || (a.price ?? Infinity) - (b.price ?? Infinity));
   return { product: prod, composition: prod.form, count: alternatives.length, alternatives };
+}
+
+// أسماء الشركات الفريدة
+function companyNames() {
+  return [...new Set(cache.items.map((x) => x.company).filter(Boolean))];
+}
+
+// طول البادئة المشتركة بين كلمتين
+function prefixLen(a, b) {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return i;
+}
+
+// اقتراح أقرب الأسماء عند تعذّر المطابقة، مرتّبة بقوة التشابه لا بترتيب ورودها.
+// النتيجة = مجموع أطول بادئة مشتركة (3 أحرف فأكثر) لكل كلمة في الاستعلام.
+function suggestCompanies(query) {
+  const qt = normName(query).split(' ').filter(Boolean);
+  return companyNames()
+    .map((n) => {
+      const nt = normName(n).split(' ');
+      const score = qt.reduce((sum, a) =>
+        sum + Math.max(0, ...nt.map((b) => (prefixLen(a, b) >= 3 ? prefixLen(a, b) : 0))), 0);
+      return { name: n, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.name.length - b.name.length)
+    .slice(0, 10)
+    .map((x) => x.name);
 }
 
 // ---------------------------------------------------------------- التوجيه
@@ -187,11 +363,19 @@ const server = http.createServer(async (req, res) => {
           'GET /health': 'فحص الحالة',
           'GET /api/stats': 'إحصائيات عامة',
           'GET /api/companies': 'قائمة الشركات مع العدد',
+        'GET /api/companies/:name': 'أدوية شركة واحدة (مطابقة مرنة + اقتراحات)',
           'GET /api/products': 'المنتجات (q, company, barcode, limit, offset, all)',
           'GET /api/products/:barcode': 'منتج واحد بالباركود',
           'GET /api/alternatives/:barcode': 'بدائل الدواء (نفس التركيب) مرتّبة من الأرخص',
           'GET /api/sync': 'مزامنة للطرف الثالث: كاملة (بلا since) أو تزايدية (?since=<cursor>)',
-          'GET /api/refresh': 'إعادة جلب البيانات من المصدر فورًا',
+          'GET /api/refresh': 'إعادة جلب المنتجات وأسعار النت من المصدر فورًا',
+        },
+        net_prices: {
+          enabled: netCredentialsAvailable(),
+          field: 'net_price (+ net_updated_at) مدموج في كل كائن منتج',
+          note: netCredentialsAvailable()
+            ? 'مفعّل — يحتاج توكن صالح (username/password أو PHARMA_ACCESS_TOKEN)'
+            : 'معطّل — زوّد PHARMA_USERNAME/PHARMA_PASSWORD أو PHARMA_ACCESS_TOKEN',
         },
       });
     }
@@ -202,22 +386,35 @@ const server = http.createServer(async (req, res) => {
         cached: !!cache.items,
         cached_items: cache.items ? cache.items.length : 0,
         cache_age_sec: cache.fetchedAt ? Math.round((Date.now() - cache.fetchedAt) / 1000) : null,
+        net_prices: {
+          enabled: netCredentialsAvailable(),
+          count: netCache.bySako.size,
+          age_sec: netCache.fetchedAt ? Math.round((Date.now() - netCache.fetchedAt) / 1000) : null,
+          last_error: netCache.lastError,
+          auth_mode: STATIC_TOKEN ? 'static_token' : (PHARMA_USERNAME ? 'login' : 'none'),
+          subscription_type: auth.subscriptionType,
+        },
       });
     }
 
     if (p === '/api/refresh') {
       await ensureData(true);
-      return sendJSON(res, 200, { ok: true, refreshed: true, ...cache.meta });
+      await ensureNetPrices(true);
+      return sendJSON(res, 200, {
+        ok: true, refreshed: true, ...cache.meta,
+        net_prices_count: netCache.bySako.size, net_prices_error: netCache.lastError,
+      });
     }
 
     // مزامنة للطرف الثالث: كاملة (بلا since) أو تزايدية (مع since/cursor)
     // العميل يخزّن قيمة `cursor` ويمرّرها في الطلب التالي عبر ?since=<cursor>
     if (p === '/api/sync') {
+      await ensureNetPrices(); // يضمن أحدث أسعار نت قبل الدمج (يفشل بهدوء)
       const since = qp.get('since') || qp.get('last_sync_utc');
       if (since) {
         // تزايدية: نمرّر بروتوكول المصدر الرسمي (state=has_data)
         const snap = await fetchUpstream({ state: 'has_data', last_sync_utc: since });
-        const items = (snap.items || []).map(mapItem);
+        const items = (snap.items || []).map(mapItem).map(withNet);
         return sendJSON(res, 200, {
           ok: true,
           mode: 'delta',
@@ -237,12 +434,13 @@ const server = http.createServer(async (req, res) => {
         cursor: cache.meta.next_sync_utc || cache.meta.generated_at_utc,
         server_time: new Date().toISOString(),
         count: cache.items.length,
-        items: cache.items,
+        items: cache.items.map(withNet),
       });
     }
 
     // كل ما يلي يحتاج بيانات
     await ensureData();
+    await ensureNetPrices(); // أسعار النت للدمج (يفشل بهدوء عند غياب الاعتمادات)
 
     if (p === '/api/stats') {
       return sendJSON(res, 200, {
@@ -251,6 +449,9 @@ const server = http.createServer(async (req, res) => {
         companies: new Set(cache.items.map((x) => x.company || '—')).size,
         compositions: cache.altIndex.size,
         compositions_with_alternatives: [...cache.altIndex.values()].filter((v) => v.length > 1).length,
+        net_prices_enabled: netCredentialsAvailable(),
+        net_prices_count: netCache.bySako.size,
+        net_prices_error: netCache.lastError,
         source_generated_at_utc: cache.meta.generated_at_utc,
         cached_at: new Date(cache.fetchedAt).toISOString(),
       });
@@ -265,13 +466,46 @@ const server = http.createServer(async (req, res) => {
       return sendJSON(res, 200, { ok: true, total: companies.length, companies });
     }
 
+    // أدوية شركة واحدة: /api/companies/:name
+    // المطابقة مرنة: تطابق تام بعد التطبيع، ثم احتواء جزئي، ثم اقتراحات عند الفشل
+    const coMatch = p.match(/^\/api\/companies\/(.+)$/);
+    if (coMatch) {
+      const raw = decodeURIComponent(coMatch[1]).trim();
+      const key = normName(raw);
+      let matched = companyNames().filter((n) => normName(n) === key);
+      if (!matched.length) matched = companyNames().filter((n) => normName(n).includes(key));
+      if (!matched.length) {
+        return sendJSON(res, 404, {
+          ok: false, error: 'company_not_found', query: raw, suggestions: suggestCompanies(raw),
+        });
+      }
+
+      const set = new Set(matched);
+      let list = cache.items.filter((x) => set.has(x.company));
+      const q = (qp.get('q') || '').trim().toLowerCase();
+      if (q) list = list.filter((x) =>
+        String(x.name || '').toLowerCase().includes(q) ||
+        String(x.nameEn || '').toLowerCase().includes(q) ||
+        String(x.barcode || '').toLowerCase().includes(q));
+
+      const all = qp.get('all') === 'true' || qp.get('all') === '1';
+      const limit = Math.min(Number(qp.get('limit')) || 100, 1000);
+      const offset = Number(qp.get('offset')) || 0;
+      const total = list.length;
+      const items = (all ? list : list.slice(offset, offset + limit)).map(withNet);
+      return sendJSON(res, 200, {
+        ok: true, query: raw, matched, total, count: items.length,
+        offset: all ? 0 : offset, limit: all ? total : limit, items,
+      });
+    }
+
     // منتج واحد بالباركود: /api/products/:barcode  أو  /api/alternatives/:barcode
     const prodMatch = p.match(/^\/api\/products\/(.+)$/);
     if (prodMatch) {
       const bc = decodeURIComponent(prodMatch[1]).replace(/,+$/, '');
       const prod = cache.byBarcode.get(bc);
       if (!prod) return sendJSON(res, 404, { ok: false, error: 'not_found', barcode: bc });
-      return sendJSON(res, 200, { ok: true, product: prod });
+      return sendJSON(res, 200, { ok: true, product: withNet(prod) });
     }
 
     const altMatch = p.match(/^\/api\/alternatives\/(.+)$/);
@@ -279,7 +513,11 @@ const server = http.createServer(async (req, res) => {
       const bc = decodeURIComponent(altMatch[1]).replace(/,+$/, '');
       const r = matchAlternatives(bc);
       if (!r) return sendJSON(res, 404, { ok: false, error: 'not_found', barcode: bc });
-      return sendJSON(res, 200, { ok: true, ...r });
+      return sendJSON(res, 200, {
+        ok: true, ...r,
+        product: withNet(r.product),
+        alternatives: r.alternatives.map(withNet),
+      });
     }
 
     // قائمة المنتجات مع الفلترة والتصفّح
@@ -300,7 +538,7 @@ const server = http.createServer(async (req, res) => {
         String(x.barcode || '').toLowerCase().includes(q));
 
       const total = list.length;
-      const items = all ? list : list.slice(offset, offset + limit);
+      const items = (all ? list : list.slice(offset, offset + limit)).map(withNet);
       return sendJSON(res, 200, {
         ok: true, total, count: items.length,
         offset: all ? 0 : offset, limit: all ? total : limit, items,
@@ -321,4 +559,15 @@ server.listen(PORT, () => {
     () => console.log(`تم تحميل ${cache.meta.total} دواء في الذاكرة.`),
     (e) => console.error('فشل التحميل المسبق:', e.message)
   );
+  // تحميل مسبق لأسعار النت (إن توفّرت الاعتمادات) — يفشل بهدوء
+  if (netCredentialsAvailable()) {
+    ensureNetPrices().then(
+      () => console.log(netCache.lastError
+        ? `تعذّر تحميل أسعار النت: ${netCache.lastError}`
+        : `تم تحميل ${netCache.bySako.size} سعر نت في الذاكرة.`),
+      (e) => console.error('فشل تحميل أسعار النت:', e.message)
+    );
+  } else {
+    console.log('أسعار النت: معطّلة (لا توجد اعتمادات). زوّد PHARMA_USERNAME/PHARMA_PASSWORD أو PHARMA_ACCESS_TOKEN.');
+  }
 });

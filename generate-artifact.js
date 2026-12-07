@@ -213,8 +213,8 @@ const html = `<meta charset="utf-8" />
       <table>
         <thead>
           <tr>
-            <th>#</th><th>الاسم</th><th>الاسم الإنجليزي</th><th>الباركود</th>
-            <th>السعر</th><th>الشركة</th><th>البدائل</th><th>الاستخدام</th><th>الجرعة</th><th>التركيب</th>
+            <th>#</th><th>الاسم</th><th>الباركود</th><th>السعر</th>
+            <th>الاسم الإنجليزي</th><th>الشركة</th><th>البدائل</th><th>الاستخدام</th><th>الجرعة</th><th>التركيب</th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>
@@ -265,9 +265,9 @@ function render(reset) {
     return '<tr>'
       + '<td data-label="#">' + (shown + i + 1) + '</td>'
       + '<td data-label="الاسم">' + esc(r[I.NAME]) + '</td>'
-      + '<td class="en" data-label="الاسم الإنجليزي">' + esc(r[I.EN]) + '</td>'
       + '<td data-label="الباركود">' + esc(r[I.BC]) + '</td>'
       + '<td class="price" data-label="السعر">' + esc(r[I.PRICE]) + '</td>'
+      + '<td class="en" data-label="الاسم الإنجليزي">' + esc(r[I.EN]) + '</td>'
       + '<td data-label="الشركة"><span class="company-tag">' + esc(r[I.CO]) + '</span></td>'
       + '<td data-label="البدائل">' + alt + '</td>'
       + '<td data-label="الاستخدام">' + esc(r[I.USES]) + '</td>'
